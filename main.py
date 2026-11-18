@@ -239,9 +239,9 @@ async def _limit_body_size(request: Request, call_next):
 # endpoint index) so it survives config reloads; pruned to configured names on
 # reload. Affects routing of new requests only; in-flight requests finish.
 _manual_down: set[str] = set()
-# Last failure reason and wall-clock time per endpoint index, surfaced on the dashboard.
-_last_failure: dict[int, str] = {}
-_last_failure_time: dict[int, float] = {}
+# Last outcome per endpoint index, surfaced on the dashboard: wall-clock "at"
+# plus either "error" or the success stats.
+_last_result: dict[int, dict] = {}
 
 
 def _is_available(idx: int) -> bool:
@@ -350,8 +350,7 @@ def _pinned_via(group: str, skey: str) -> str | None:
 
 
 def _mark_down(idx: int, reason: str, request_context: str = ""):
-    _last_failure[idx] = _clip(reason)
-    _last_failure_time[idx] = time.time()
+    _last_result[idx] = {"at": time.time(), "error": _clip(reason)}
     cooloff = config.SETTINGS.cooloff_seconds
     _cooloff_until[idx] = time.monotonic() + cooloff
     _stats["failures"][idx] += 1
@@ -360,10 +359,17 @@ def _mark_down(idx: int, reason: str, request_context: str = ""):
     log.warning("endpoint %s marked down for %ss%s: %s", ep.base_url, cooloff, context, _clip(reason))
 
 
-def _count_success(idx: int):
+def _count_success(idx: int, metrics: requestlog.RequestMetrics):
     """Record a genuinely healthy completion for the endpoint. Streaming defers
     this to the stream's terminal finally; buffered/race call it on success."""
     _stats["successes"][idx] += 1
+    _last_result[idx] = {
+        "at": time.time(),
+        "ttft_ms": metrics.ttft_ms,
+        "elapsed_ms": metrics.elapsed_ms,
+        "tokens": metrics.tokens,
+        "tokens_per_sec": metrics.tokens_per_sec,
+    }
 
 
 class UpstreamError(Exception):
@@ -631,6 +637,7 @@ async def _proxy_stream(ep: Endpoint, path: str, headers: dict, body: bytes, met
     on_done() always (slot release). A client abort is none of these."""
     url = f"{ep.base_url}/{path}"
     t0 = time.monotonic()
+    metrics.ttft_ms = None  # performance retries reuse metrics; TTFT is per attempt
     req = http_client.build_request("POST", url, headers=headers, content=body)
     try:
         resp = await _send_upstream(req, ep, stream=True)
@@ -1585,7 +1592,7 @@ async def _race_request(path: str, body_dict: dict, is_streaming: bool, group: s
         if via:
             result.headers["X-StableLLM-Via"] = via
 
-    _count_success(win_idx)
+    _count_success(win_idx, race_metrics)
     _set_session_pin(group, session_key, win_idx, race_metrics.via or None)
     _set_meta_headers(result, provider=ep.provider, model=model_name, mode=config.MODE_RACE, group=group, via=race_metrics.via or None, pin=race_pin)
     return result, True
@@ -1708,8 +1715,7 @@ def _merged_state_rows() -> dict[tuple[str, str], dict]:
                 "groups": used_by[key],
                 "state": "up",
                 "cooloff_secs_left": 0.0,
-                "last_error": "",
-                "last_error_at": 0,
+                "last_result": None,
                 "inflight": inflight,
                 "max_concurrency": 0,
                 "requests": 0,
@@ -1720,9 +1726,9 @@ def _merged_state_rows() -> dict[tuple[str, str], dict]:
         row["requests"] += _stats["requests"].get(idx, 0)
         row["successes"] += _stats["successes"].get(idx, 0)
         row["failures"] += _stats["failures"].get(idx, 0)
-        if _last_failure.get(idx) and _last_failure_time[idx] >= row["last_error_at"]:
-            row["last_error"] = _last_failure[idx]
-            row["last_error_at"] = _last_failure_time[idx]
+        res = _last_result.get(idx)
+        if res and (row["last_result"] is None or res["at"] >= row["last_result"]["at"]):
+            row["last_result"] = res
         if ep.provider in _manual_down:
             row["state"] = "down"
         elif now < _cooloff_until.get(idx, 0) and row["state"] != "down":
@@ -1996,6 +2002,20 @@ function fmtAge(secs) {
   return Math.round(secs / 86400) + 'd ago';
 }
 
+// Last request outcome: the error, or ttft (stream) / elapsed (buffered), tokens, tok/s.
+function resultCell(res) {
+  const cell = el('td', null, 'mono');
+  if (!res) { cell.appendChild(el('span', '\u2013', 'dim')); return cell; }
+  if (res.error) cell.appendChild(el('div', res.error, 'err'));
+  else cell.appendChild(el('div', ['ok',
+    res.ttft_ms != null ? 'ttft ' + fmtMs(res.ttft_ms) : 'took ' + fmtMs(res.elapsed_ms),
+    (res.tokens ?? '\u2013') + ' tok', fmtTps(res.tokens_per_sec)].join(' \u00b7 '), 'ok'));
+  const age = el('span', fmtAge(stateData.now - res.at), 'dim');
+  age.title = new Date(res.at * 1000).toLocaleString();
+  cell.appendChild(age);
+  return cell;
+}
+
 function renderUptime() {
   if (!stateData) return;
   $('uptime').textContent = 'uptime ' + fmtDur(stateData.now - stateData.started_at);
@@ -2016,25 +2036,16 @@ function renderProviders() {
   const t = $('providers'); t.textContent = '';
   const byProv = {};
   for (const g of Object.values(stateData.groups)) for (const r of g.rows) {
-    const p = byProv[r.provider] || (byProv[r.provider] = { down: stateData.manual_down.includes(r.provider), err: '', errAt: 0 });
-    if (r.last_error && r.last_error_at >= p.errAt) {
-      p.err = r.last_error;
-      p.errAt = r.last_error_at;
-    }
+    const p = byProv[r.provider] || (byProv[r.provider] = { down: stateData.manual_down.includes(r.provider), res: null });
+    if (r.last_result && (!p.res || r.last_result.at >= p.res.at)) p.res = r.last_result;
   }
-  const head = el('tr'); for (const h of ['provider', 'state', 'last error', '']) head.appendChild(el('th', h));
+  const head = el('tr'); for (const h of ['provider', 'state', 'last result', '']) head.appendChild(el('th', h));
   t.appendChild(head);
   for (const [prov, p] of Object.entries(byProv).sort()) {
     const tr = el('tr');
     tr.appendChild(el('td', prov, 'mono'));
     tr.appendChild(el('td', p.down ? 'Forced Down' : '', p.down ? 'pill down' : ''));
-    const errCell = el('td', p.err, 'err');
-    if (p.err) {
-      const age = el('div', fmtAge(stateData.now - p.errAt), 'dim');
-      age.title = new Date(p.errAt * 1000).toLocaleString();
-      errCell.appendChild(age);
-    }
-    tr.appendChild(errCell);
+    tr.appendChild(resultCell(p.res));
     const act = el('td');
     const btn = el('button', p.down ? 'bring up' : 'mark down');
     btn.addEventListener('click', async () => {
@@ -2076,7 +2087,7 @@ function renderGroups() {
   const d = $('groups'); d.textContent = '';
   const cols = [['#', ''], ['preferred', ''], ['provider', ''], ['model', ''], ['state', ''], ['groups', ''], ['inflight (curr/limit)', 'num'], ['req/success/fail (across all groups)', 'num']];
   if (historyData.enabled) cols.push(['15m \u00b7 1h \u00b7 24h (reqs \u00b7 ttft \u00b7 tok/s)', '']);
-  cols.push(['last error', '']);
+  cols.push(['last result', '']);
   for (const [name, g] of Object.entries(stateData.groups)) {
     const t = el('tbody');
     const race = g.mode === 'race';
@@ -2109,18 +2120,6 @@ function renderGroups() {
       const capped = r.max_concurrency > 0 && r.inflight >= r.max_concurrency;
       tr.appendChild(el('td', r.inflight + '/' + (r.max_concurrency > 0 ? r.max_concurrency : '\u2013'), 'num mono' + (capped ? ' hot' : '')));
       tr.appendChild(el('td', r.requests + '/' + r.successes + '/' + r.failures, 'num mono'));
-      const errCell = el('td', null, 'mono');
-      if (r.last_error) {
-        const age = el('span', fmtAge(stateData.now - r.last_error_at));
-        if (r.last_error_at) {
-          age.className = 'dim';
-          age.title = new Date(r.last_error_at * 1000).toLocaleString();
-        }
-        errCell.appendChild(el('div', r.last_error, 'err'));
-        errCell.appendChild(age);
-      } else {
-        errCell.appendChild(el('span', '\u2013', 'dim'));
-      }
       if (historyData.enabled) {
         const s = historyData.summary[r.provider + '|' + r.model];
         const cell = el('td', null, 'mono');
@@ -2130,7 +2129,7 @@ function renderGroups() {
         }
         tr.appendChild(cell);
       }
-      tr.appendChild(errCell);
+      tr.appendChild(resultCell(r.last_result));
       t.appendChild(tr);
     }
     d.appendChild(t);
@@ -2227,8 +2226,7 @@ def _reset_runtime_state():
     _performance_catalogs.clear()
     global _pin_promotions
     _pin_promotions = 0
-    _last_failure.clear()  # keyed by endpoint index; stale after reload
-    _last_failure_time.clear()
+    _last_result.clear()  # keyed by endpoint index; stale after reload
     # Manual downs are name-keyed and survive reloads, but a provider that no
     # longer exists must not stay disabled invisibly.
     _manual_down.intersection_update(ep.provider for ep in config.ENDPOINTS)
@@ -2479,7 +2477,7 @@ async def proxy(request: Request, path: str, authorization: str | None = Header(
 
         release = _slot_releaser(ep, model_name)
         mark_failed = lambda r, idx=idx, request_context=request_context: _mark_down(idx, r, request_context)
-        count_success = lambda idx=idx: _count_success(idx)
+        count_success = lambda idx=idx, metrics=metrics: _count_success(idx, metrics)
         owns_release = True
         try:
             while True:
@@ -2502,7 +2500,7 @@ async def proxy(request: Request, path: str, authorization: str | None = Header(
                 # outcome isn't known yet here, so it counts via on_success when
                 # the generator's finally runs; buffered knows already.
                 if not is_streaming:
-                    _count_success(idx)
+                    _count_success(idx, metrics)
                 _set_session_pin(group_name, session_key, idx, result.headers.get("X-StableLLM-Via"))
                 if had_pin:
                     pin = f"{'hit' if idx == pinned_idx else 'bounce'}; home={pin_home}"

@@ -86,10 +86,9 @@ async def test_dashboard_state_groups_rows_in_routing_order(app_factory):
     m._stats["requests"][0] = 5
     m._stats["successes"][0] = 4
     m._stats["failures"][0] = 1
-    m._last_failure[0] = "older error"
-    m._last_failure_time[0] = 1000.0
-    m._last_failure[2] = "HTTP 503: upstream died"
-    m._last_failure_time[2] = 1234.5
+    m._last_result[0] = {"at": 1000.0, "error": "older error"}
+    newer_success = {"at": 1234.5, "ttft_ms": 800.0, "elapsed_ms": None, "tokens": 50, "tokens_per_sec": 40.0}
+    m._last_result[2] = newer_success
 
     resp = await _get(app, "/dashboard/api/state", {"X-Config-Password": "secret"})
     assert resp.status_code == 200
@@ -101,8 +100,7 @@ async def test_dashboard_state_groups_rows_in_routing_order(app_factory):
 
     row = _rows(state, "one")["a|(passthrough)"]
     assert row["requests"] == 5 and row["successes"] == 4 and row["failures"] == 1
-    assert row["last_error"] == "HTTP 503: upstream died"
-    assert row["last_error_at"] == 1234.5
+    assert row["last_result"] == newer_success
     assert row["state"] == "up"
 
     # The same routing identity appears in both group sections, with the same payload.

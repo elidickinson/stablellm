@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import time
 
 import httpx
 import pytest
@@ -559,6 +560,7 @@ async def test_streamed_rate_limit_before_content_retries_as_order(performance_a
             return httpx.Response(200, json={"data": {"endpoints": [_priced("fast", 400, 100), _priced("slow", 100, 60)]}})
         post_calls += 1
         if post_calls == 1:
+            time.sleep(0.3)  # slow failed attempt must not count toward the retry's TTFT
             sse = b': OPENROUTER PROCESSING\n\ndata: {"error":{"message":"Provider returned error","code":429}}\n\n'
         else:
             sse = b'data: {"choices":[{"delta":{"content":"ok"}}],"provider":"Slow Co"}\n\ndata: [DONE]\n\n'
@@ -576,6 +578,8 @@ async def test_streamed_rate_limit_before_content_retries_as_order(performance_a
     assert calls[2][2]["provider"]["order"] == ["slow"]
     main = sys.modules["main"]
     assert main._cooloff_until.get(0, 0) == 0
+    assert "error" not in main._last_result[0]
+    assert main._last_result[0]["ttft_ms"] < 300
 
 
 @pytest.mark.asyncio

@@ -377,7 +377,7 @@ async def test_error_as_first_stream_event_fails_over(proxy_app):
     assert resp.status_code == 200
     assert b"overloaded" not in resp.content
     assert b"ok" in resp.content
-    assert main._last_failure[0] == "overloaded; 503"
+    assert main._last_result[0]["error"] == "overloaded; 503"
     assert main._cooloff_until.get(0, 0) > time.monotonic()
 
 
@@ -867,7 +867,7 @@ async def test_race_invalid_nonstream_json_cannot_win(proxy_app):
     resp = await _post(app, {"model": "fast:race", "messages": []})
     assert resp.status_code == 200
     assert resp.json()["who"] == "b"
-    assert main._last_failure[0].startswith("invalid JSON")
+    assert main._last_result[0]["error"].startswith("invalid JSON")
 
 
 @pytest.mark.asyncio
@@ -887,7 +887,7 @@ async def test_race_malformed_stream_body_cannot_win(proxy_app):
     resp = await _post(app, {"model": "fast:race", "stream": True, "messages": []})
     assert resp.status_code == 200
     assert resp.headers["x-stablellm-provider"] == "b"
-    assert main._last_failure[0].startswith("invalid SSE")
+    assert main._last_result[0]["error"].startswith("invalid SSE")
 
 
 @pytest.mark.asyncio
@@ -905,7 +905,7 @@ async def test_race_error_body_cannot_win(proxy_app):
     resp = await _post(app, {"model": "fast:race", "messages": []})
     assert resp.status_code == 200
     assert resp.json()["who"] == "b"
-    assert "error body" in main._last_failure[0]
+    assert "error body" in main._last_result[0]["error"]
 
 
 @pytest.mark.asyncio
@@ -925,7 +925,7 @@ async def test_race_stream_error_body_cannot_win(proxy_app):
     resp = await _post(app, {"model": "fast:race", "stream": True, "messages": []})
     assert resp.status_code == 200
     assert resp.headers["x-stablellm-provider"] == "b"
-    assert "stream error" in main._last_failure[0]
+    assert "stream error" in main._last_result[0]["error"]
 
 
 @pytest.mark.asyncio
