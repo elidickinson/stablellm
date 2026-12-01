@@ -1285,6 +1285,7 @@ async def test_race_bounds_loser_waiting_for_headers(proxy_app, monkeypatch):
     assert finish_calls[0][1]["total"] == 2
     assert all(value == 0 for value in main._inflight.values())
     assert not main._cooloff_until
+    assert "drain budget" in main._last_result[1]["error"]
 
 
 @pytest.mark.asyncio

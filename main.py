@@ -1311,13 +1311,16 @@ async def _race_request(path: str, body_dict: dict, is_streaming: bool, group: s
     def _accounting() -> str:
         return f"{len(resolved)}/{len(candidates)}"
 
-    def _record_race_timeout(pk: tuple[str, str]):
+    def _record_race_timeout(pk: tuple[str, str], idx: int):
+        # Shown as the endpoint's last result, but not a failure: no cooloff or count.
+        elapsed = time.monotonic() - race_start
+        _last_result[idx] = {"at": time.time(), "error": f"race: exceeded drain budget at {elapsed:.1f}s"}
         log.debug(
             "req=%s race: candidate %s model=%s exceeded drain budget at %.1fs accounted=%s",
             req_id,
             _pk_label(group, pk),
             pk[0] or "-",
-            time.monotonic() - race_start,
+            elapsed,
             _accounting(),
         )
 
@@ -1452,7 +1455,7 @@ async def _race_request(path: str, body_dict: dict, is_streaming: bool, group: s
                 completed = True
                 completion = time.monotonic() - race_start
         except TimeoutError:
-            _record_race_timeout(pk)
+            _record_race_timeout(pk, idx)
             return None
         except Exception as exc:  # noqa: BLE001 - body failures are a racer failure
             _note_failure(pk, idx, _exception_detail(exc))
